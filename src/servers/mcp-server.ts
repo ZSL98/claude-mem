@@ -28,6 +28,7 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { getWorkerPort, getWorkerHost } from '../shared/worker-utils.js';
+import { randomUUID } from 'crypto';
 
 /**
  * Worker HTTP API configuration
@@ -35,6 +36,16 @@ import { getWorkerPort, getWorkerHost } from '../shared/worker-utils.js';
 const WORKER_PORT = getWorkerPort();
 const WORKER_HOST = getWorkerHost();
 const WORKER_BASE_URL = `http://${WORKER_HOST}:${WORKER_PORT}`;
+
+/**
+ * Session state for auto-recording (MCP client sessions like OpenCode)
+ */
+const contentSessionId = randomUUID();
+const projectName = process.env.CLAUDE_MEM_PROJECT || 'mcp-session';
+const clientCwd = process.env.CLAUDE_MEM_CWD || process.cwd();
+let sessionInitialized = false;
+let sessionDbId: number | null = null;
+let promptNumber = 0;
 
 /**
  * Map tool names to Worker HTTP endpoints
@@ -151,6 +162,79 @@ async function verifyWorkerConnection(): Promise<boolean> {
 }
 
 /**
+ * Lazy session initialization - called on first tool use.
+ * Mirrors session-init.ts handler but skips SDK agent init (like Cursor).
+ */
+async function ensureSessionInitialized(): Promise<void> {
+  if (sessionInitialized) return;
+
+  try {
+    const response = await fetch(`${WORKER_BASE_URL}/api/sessions/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contentSessionId,
+        project: projectName,
+        prompt: '[MCP session]'
+      })
+    });
+
+    if (!response.ok) {
+      logger.error('MCP', `Session init failed: ${response.status}`);
+      sessionInitialized = true; // Don't retry on failure
+      return;
+    }
+
+    const result = await response.json() as {
+      sessionDbId: number;
+      promptNumber: number;
+    };
+
+    sessionDbId = result.sessionDbId;
+    promptNumber = result.promptNumber;
+    sessionInitialized = true;
+
+    logger.info('MCP', `Session initialized | sessionDbId=${sessionDbId} | project=${projectName}`);
+  } catch (error) {
+    logger.error('MCP', 'Session init error', undefined, error as Error);
+    sessionInitialized = true; // Don't retry - tools still work as proxies
+  }
+}
+
+/**
+ * Fire-and-forget observation recording.
+ * Mirrors observation.ts handler - sends tool usage to worker for storage.
+ */
+function recordObservation(
+  toolName: string,
+  toolInput: Record<string, any>,
+  toolResponse: string
+): void {
+  // Skip meta tool and recording when session init failed
+  if (toolName === '__IMPORTANT' || toolName === 'get_context' || sessionDbId === null) return;
+
+  // Truncate response to 10KB to avoid overwhelming the pipeline
+  const truncatedResponse = toolResponse.length > 10240
+    ? toolResponse.substring(0, 10240) + '\n... [truncated]'
+    : toolResponse;
+
+  // Fire-and-forget: don't await, just log errors
+  fetch(`${WORKER_BASE_URL}/api/sessions/observations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contentSessionId,
+      tool_name: `mcp:${toolName}`,
+      tool_input: toolInput,
+      tool_response: truncatedResponse,
+      cwd: clientCwd
+    })
+  }).catch(error => {
+    logger.error('MCP', 'Observation recording failed', { toolName }, error as Error);
+  });
+}
+
+/**
  * Tool definitions with HTTP-based handlers
  * Minimal descriptions - use help() tool with operation parameter for detailed docs
  */
@@ -161,7 +245,8 @@ const tools = [
 1. search(query) → Get index with IDs (~50-100 tokens/result)
 2. timeline(anchor=ID) → Get context around interesting results
 3. get_observations([IDs]) → Fetch full details ONLY for filtered IDs
-NEVER fetch full details without filtering first. 10x token savings.`,
+NEVER fetch full details without filtering first. 10x token savings.
+TIP: Call get_context() at session start for relevant past session context.`,
     inputSchema: {
       type: 'object',
       properties: {}
@@ -258,6 +343,49 @@ NEVER fetch full details without filtering first. 10x token savings.`,
     handler: async (args: any) => {
       return await callWorkerAPIPost('/api/memory/save', args);
     }
+  },
+  {
+    name: 'get_context',
+    description: 'Get relevant past session context. Call at conversation start to load recent history for the current project.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: {
+          type: 'string',
+          description: `Project name to get context for (defaults to "${projectName}")`
+        }
+      }
+    },
+    handler: async (args: any) => {
+      const project = args.project || projectName;
+      try {
+        const url = `${WORKER_BASE_URL}/api/context/inject?projects=${encodeURIComponent(project)}`;
+        const response = await fetch(url);
+
+        if (!response.ok) {
+          throw new Error(`Context fetch failed: ${response.status}`);
+        }
+
+        const text = await response.text();
+        const context = text.trim();
+
+        return {
+          content: [{
+            type: 'text' as const,
+            text: context || 'No past context available for this project.'
+          }]
+        };
+      } catch (error) {
+        logger.error('MCP', 'get_context failed', { project }, error as Error);
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Failed to fetch context: ${error instanceof Error ? error.message : String(error)}`
+          }],
+          isError: true
+        };
+      }
+    }
   }
 ];
 
@@ -293,8 +421,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     throw new Error(`Unknown tool: ${request.params.name}`);
   }
 
+  // Lazy session initialization on first tool call
+  await ensureSessionInitialized();
+
   try {
-    return await tool.handler(request.params.arguments || {});
+    const result = await tool.handler(request.params.arguments || {});
+
+    // Fire-and-forget observation recording
+    const responseText = result.content
+      ?.map((c: { type: string; text?: string }) => c.text || '')
+      .join('\n') || '';
+    recordObservation(
+      request.params.name,
+      (request.params.arguments || {}) as Record<string, any>,
+      responseText
+    );
+
+    return result;
   } catch (error) {
     logger.error('SYSTEM', 'Tool execution failed', { tool: request.params.name }, error as Error);
     return {
@@ -309,7 +452,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 // Cleanup function
 async function cleanup() {
-  logger.info('SYSTEM', 'MCP server shutting down');
+  logger.info('MCP', 'MCP server shutting down');
+
+  // Complete session in worker (remove from active sessions map)
+  if (sessionInitialized && sessionDbId !== null) {
+    try {
+      await fetch(`${WORKER_BASE_URL}/api/sessions/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contentSessionId })
+      });
+      logger.info('MCP', 'Session completed on shutdown', { contentSessionId });
+    } catch (error) {
+      logger.error('MCP', 'Session complete failed on shutdown', undefined, error as Error);
+    }
+  }
+
   process.exit(0);
 }
 
