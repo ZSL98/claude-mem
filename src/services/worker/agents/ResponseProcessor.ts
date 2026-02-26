@@ -11,13 +11,15 @@
  * This module extracts 150+ lines of duplicate code from SDKAgent, GeminiAgent, and OpenRouterAgent.
  */
 
+import { appendFileSync, existsSync, mkdirSync } from 'fs';
+import { join } from 'path';
 import { logger } from '../../../utils/logger.js';
 import { parseObservations, parseSummary, type ParsedObservation, type ParsedSummary } from '../../../sdk/parser.js';
 import { updateCursorContextForProject } from '../../integrations/CursorHooksInstaller.js';
 import { updateFolderClaudeMdFiles } from '../../../utils/claude-md-utils.js';
 import { getWorkerPort } from '../../../shared/worker-utils.js';
 import { SettingsDefaultsManager } from '../../../shared/SettingsDefaultsManager.js';
-import { USER_SETTINGS_PATH } from '../../../shared/paths.js';
+import { USER_SETTINGS_PATH, DATA_DIR } from '../../../shared/paths.js';
 import type { ActiveSession } from '../../worker-types.js';
 import type { DatabaseManager } from '../DatabaseManager.js';
 import type { SessionManager } from '../SessionManager.js';
@@ -64,6 +66,9 @@ export async function processAgentResponse(
   // Parse observations and summary
   const observations = parseObservations(text, session.contentSessionId);
   const summary = parseSummary(text, session.sessionDbId);
+
+  // Record compression benchmark data (fire-and-forget, never blocks)
+  recordCompressionBenchmark(text, observations, session, discoveryTokens, agentName);
 
   // Convert nullable fields to empty strings for storeSummary (if summary exists)
   const summaryForStore = normalizeSummaryForStorage(summary);
@@ -324,4 +329,58 @@ async function syncAndBroadcastSummary(
   updateCursorContextForProject(session.project, getWorkerPort()).catch(error => {
     logger.warn('CURSOR', 'Context update failed (non-critical)', { project: session.project }, error as Error);
   });
+}
+
+/**
+ * Record compression benchmark data to CSV for analysis.
+ * Fire-and-forget — failures never break compression.
+ */
+const BENCHMARK_DIR = join(DATA_DIR, 'benchmark');
+const CSV_PATH = join(BENCHMARK_DIR, 'compression-log.csv');
+const CSV_HEADER = 'timestamp,session_id,project,prompt_number,input_length,output_length,observation_count,types,agent,discovery_tokens\n';
+
+function recordCompressionBenchmark(
+  text: string,
+  observations: ParsedObservation[],
+  session: ActiveSession,
+  discoveryTokens: number,
+  agentName: string
+): void {
+  try {
+    if (observations.length === 0) return;
+
+    if (!existsSync(BENCHMARK_DIR)) mkdirSync(BENCHMARK_DIR, { recursive: true });
+    if (!existsSync(CSV_PATH)) appendFileSync(CSV_PATH, CSV_HEADER);
+
+    const inputLength = session.conversationHistory
+      .filter(m => m.role === 'user')
+      .reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
+
+    const outputLength = observations.reduce((sum, obs) => {
+      return sum
+        + (obs.title?.length || 0)
+        + (obs.subtitle?.length || 0)
+        + (obs.narrative?.length || 0)
+        + obs.facts.join('').length;
+    }, 0);
+
+    const types = observations.map(o => o.type).join(';');
+
+    const row = [
+      new Date().toISOString(),
+      session.contentSessionId,
+      session.project,
+      session.lastPromptNumber,
+      inputLength,
+      outputLength,
+      observations.length,
+      `"${types}"`,
+      agentName,
+      discoveryTokens,
+    ].join(',') + '\n';
+
+    appendFileSync(CSV_PATH, row);
+  } catch {
+    // Never let benchmark logging break compression
+  }
 }
