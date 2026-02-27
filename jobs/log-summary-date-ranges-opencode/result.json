@@ -1,0 +1,27 @@
+{
+    "id": "c12e98b6-b799-4dcf-a5dd-5cc72f955825",
+    "started_at": "2026-02-26T12:50:35.546290",
+    "finished_at": "2026-02-26T12:55:57.296910",
+    "n_total_trials": 1,
+    "stats": {
+        "n_trials": 1,
+        "n_errors": 1,
+        "evals": {
+            "opencode__adhoc": {
+                "n_trials": 0,
+                "n_errors": 1,
+                "metrics": [
+                    {
+                        "mean": 0.0
+                    }
+                ],
+                "reward_stats": {},
+                "exception_stats": {
+                    "ValueError": [
+                        "log-summary-date-ranges__2zj7Jko"
+                    ]
+                }
+            }
+        }
+    }
+}

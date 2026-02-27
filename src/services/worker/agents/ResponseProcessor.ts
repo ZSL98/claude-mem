@@ -11,7 +11,7 @@
  * This module extracts 150+ lines of duplicate code from SDKAgent, GeminiAgent, and OpenRouterAgent.
  */
 
-import { appendFileSync, existsSync, mkdirSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { logger } from '../../../utils/logger.js';
 import { parseObservations, parseSummary, type ParsedObservation, type ParsedSummary } from '../../../sdk/parser.js';
@@ -350,7 +350,7 @@ function recordCompressionBenchmark(
     if (observations.length === 0) return;
 
     if (!existsSync(BENCHMARK_DIR)) mkdirSync(BENCHMARK_DIR, { recursive: true });
-    if (!existsSync(CSV_PATH)) appendFileSync(CSV_PATH, CSV_HEADER);
+    if (!existsSync(CSV_PATH) || statSync(CSV_PATH).size === 0) appendFileSync(CSV_PATH, CSV_HEADER);
 
     const inputLength = session.conversationHistory
       .filter(m => m.role === 'user')

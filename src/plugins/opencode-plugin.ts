@@ -85,17 +85,18 @@ function recordObservation(
   contentSessionId: string,
   toolName: string,
   toolInput: any,
-  toolOutput: string,
+  toolOutput: string | undefined,
   cwd: string
 ): void {
   if (sessionDbId === null) return;
   if (SKIP_TOOLS.has(toolName)) return;
 
   // Truncate output to 10KB
+  const outputStr = typeof toolOutput === 'string' ? toolOutput : JSON.stringify(toolOutput ?? '');
   const truncated =
-    toolOutput.length > 10240
-      ? toolOutput.substring(0, 10240) + '\n... [truncated]'
-      : toolOutput;
+    outputStr.length > 10240
+      ? outputStr.substring(0, 10240) + '\n... [truncated]'
+      : outputStr;
 
   // Fire-and-forget
   fetch(`${WORKER_URL}/api/sessions/observations`, {

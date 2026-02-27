@@ -6,9 +6,64 @@
  */
 
 import express, { Request, Response } from 'express';
+import { appendFileSync, existsSync, mkdirSync, statSync } from 'fs';
+import { join } from 'path';
 import { SearchManager } from '../../SearchManager.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { logger } from '../../../../utils/logger.js';
+import { DATA_DIR } from '../../../../shared/paths.js';
+
+// --- Search benchmark CSV logging ---
+const BENCHMARK_DIR = join(DATA_DIR, 'benchmark');
+const SEARCH_CSV = join(BENCHMARK_DIR, 'search-log.csv');
+const SEARCH_CSV_HEADER = 'timestamp,endpoint,query,project,params,result_length,result_count,latency_ms\n';
+
+function recordSearchBenchmark(
+  endpoint: string,
+  query: string,
+  project: string,
+  params: string,
+  resultLength: number,
+  resultCount: number,
+  latencyMs: number,
+): void {
+  try {
+    if (!existsSync(BENCHMARK_DIR)) mkdirSync(BENCHMARK_DIR, { recursive: true });
+    if (!existsSync(SEARCH_CSV) || statSync(SEARCH_CSV).size === 0) appendFileSync(SEARCH_CSV, SEARCH_CSV_HEADER);
+
+    // Escape CSV fields that may contain commas/quotes
+    const esc = (s: string) => `"${s.replace(/"/g, '""')}"`;
+
+    const row = [
+      new Date().toISOString(),
+      endpoint,
+      esc(query),
+      esc(project),
+      esc(params),
+      resultLength,
+      resultCount,
+      latencyMs,
+    ].join(',') + '\n';
+
+    appendFileSync(SEARCH_CSV, row);
+  } catch {
+    // Never let benchmark logging break search
+  }
+}
+
+/**
+ * Extract result count from a JSON response body.
+ */
+function extractResultCount(body: any): number {
+  if (Array.isArray(body)) return body.length;
+  if (body && typeof body === 'object') {
+    // Common patterns: { content: [...] }, { observations: [...] }, { results: [...] }
+    for (const key of ['content', 'observations', 'results', 'data', 'sessions', 'prompts', 'items']) {
+      if (Array.isArray(body[key])) return body[key].length;
+    }
+  }
+  return 0;
+}
 
 export class SearchRoutes extends BaseRouteHandler {
   constructor(
@@ -18,6 +73,36 @@ export class SearchRoutes extends BaseRouteHandler {
   }
 
   setupRoutes(app: express.Application): void {
+    // Benchmark middleware — intercepts all search/context routes
+    app.use(['/api/search', '/api/timeline', '/api/decisions', '/api/changes', '/api/how-it-works', '/api/context'], (req, res, next) => {
+      const start = Date.now();
+      const origJson = res.json.bind(res);
+      const origSend = res.send.bind(res);
+      const endpoint = req.path;
+      const query = (req.query.query as string) || '';
+      const project = (req.query.project as string) || (req.query.projects as string) || '';
+      const params = JSON.stringify(req.query);
+      let recorded = false;
+
+      res.json = (body: any) => {
+        if (!recorded) {
+          recorded = true;
+          const resultStr = JSON.stringify(body);
+          recordSearchBenchmark(endpoint, query, project, params, resultStr.length, extractResultCount(body), Date.now() - start);
+        }
+        return origJson(body);
+      };
+      res.send = (body: any) => {
+        if (!recorded) {
+          recorded = true;
+          const len = typeof body === 'string' ? body.length : 0;
+          recordSearchBenchmark(endpoint, query, project, params, len, 0, Date.now() - start);
+        }
+        return origSend(body);
+      };
+      next();
+    });
+
     // Unified endpoints (new consolidated API)
     app.get('/api/search', this.handleUnifiedSearch.bind(this));
     app.get('/api/timeline', this.handleUnifiedTimeline.bind(this));

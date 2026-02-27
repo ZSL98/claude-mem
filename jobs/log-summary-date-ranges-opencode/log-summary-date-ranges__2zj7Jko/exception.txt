@@ -1,0 +1,16 @@
+Traceback (most recent call last):
+  File "/Users/zhangshulai/.local/share/uv/tools/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 360, in run
+    await self._execute_agent()
+  File "/Users/zhangshulai/.local/share/uv/tools/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 249, in _execute_agent
+    await asyncio.wait_for(
+    ...<6 lines>...
+    )
+  File "/Users/zhangshulai/.local/share/uv/python/cpython-3.13.11-macos-aarch64-none/lib/python3.13/asyncio/tasks.py", line 507, in wait_for
+    return await fut
+           ^^^^^^^^^
+  File "/Users/zhangshulai/.local/share/uv/tools/harbor/lib/python3.13/site-packages/harbor/agents/installed/base.py", line 144, in run
+    self.create_run_agent_commands(rendered_instruction)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/zhangshulai/.local/share/uv/tools/harbor/lib/python3.13/site-packages/harbor/agents/installed/opencode.py", line 30, in create_run_agent_commands
+    raise ValueError("Model name must be in the format provider/model_name")
+ValueError: Model name must be in the format provider/model_name
